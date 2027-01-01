@@ -19,8 +19,10 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from .archive import archive_plan, folder_snapshot, move_files, move_folders
+from . import conpty
 from .projects import FinalOutputs, download_command
 from .rename import RENAME_DEFAULTS, RenameError, file_identity, rename_enabled, rename_items, restore_unmoved, validate_rename
+from .terminal import TerminalScreen, line_text
 from .telegram import TELEGRAM_DEFAULTS, TelegramNotifier, validate_telegram
 
 
@@ -518,8 +520,17 @@ class WindowsProcessGroup:
         self.api.AssignProcessToJobObject.restype = wintypes.BOOL
         self.api.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self.api.TerminateJobObject.restype = wintypes.BOOL
+        self.api.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        self.api.QueryInformationJobObject.restype = wintypes.BOOL
         self.api.CloseHandle.argtypes = [wintypes.HANDLE]
         self.api.CloseHandle.restype = wintypes.BOOL
+        class Accounting(ctypes.Structure):
+            _fields_ = [("total_user", ctypes.c_longlong), ("total_kernel", ctypes.c_longlong),
+                        ("period_user", ctypes.c_longlong), ("period_kernel", ctypes.c_longlong),
+                        ("faults", wintypes.DWORD), ("total_processes", wintypes.DWORD),
+                        ("active_processes", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+        self._accounting = Accounting
         self.handle = self.api.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -538,10 +549,73 @@ class WindowsProcessGroup:
         if self.handle and not self.api.TerminateJobObject(self.handle, 1):
             raise self.ctypes.WinError(self.ctypes.get_last_error())
 
+    def active_processes(self) -> int:
+        if not self.handle:
+            return 0
+        from ctypes import wintypes
+        info = self._accounting()
+        returned = wintypes.DWORD(0)
+        if not self.api.QueryInformationJobObject(self.handle, 1, self.ctypes.byref(info),
+                                                  self.ctypes.sizeof(info), self.ctypes.byref(returned)):
+            return 0
+        return int(info.active_processes)
+
     def close(self):
         if self.handle:
             self.api.CloseHandle(self.handle)
             self.handle = None
+
+
+class _VtSession:
+    """Authoritative VT screen for the active pseudo-console run.
+
+    Committed (scrolled-off) lines are appended to the plain-text .log file.
+    """
+    def __init__(self, ident: str, cols: int, rows: int, handle, outputs: FinalOutputs | None):
+        self.ident = ident
+        self.handle = handle
+        self.outputs = outputs
+        self.finished = False
+        self.log_size = 0
+        self.pending = ""
+        self.screen = TerminalScreen(cols, rows, on_line=self._on_line)
+
+    def set_handle(self, handle):
+        self.handle = handle
+
+    def _write_line(self, text: str):
+        self.handle.write(text + "\n")
+        self.handle.flush()
+        if self.outputs is not None:
+            self.outputs.feed(text + "\n")
+        self.log_size = self.handle.tell()
+
+    def _on_line(self, cells, wrap_next: bool):
+        text = line_text(cells)
+        if self.pending or wrap_next:
+            self.pending += text
+            if not wrap_next:
+                self._write_line(self.pending)
+                self.pending = ""
+        else:
+            self._write_line(text)
+
+    def flush(self):
+        if self.finished:
+            return
+        self.finished = True
+        rows = self.screen.screen_lines()
+        last = -1
+        for index, (cells, _) in enumerate(rows):
+            if line_text(cells):
+                last = index
+        for index in range(last + 1):
+            cells, wrap_next = rows[index]
+            self._on_line(cells, wrap_next)
+        if self.pending:
+            self._write_line(self.pending)
+            self.pending = ""
+        self.screen.on_line = None
 
 
 class Engine:
@@ -550,16 +624,56 @@ class Engine:
         self.events: queue.Queue = queue.Queue(maxsize=6000)
         self.shutdown = threading.Event()
         self.cancel_event = threading.Event()
-        self.process: subprocess.Popen | None = None
+        self.process = None
         self.process_group: WindowsProcessGroup | None = None
         self.active: str | None = None
         self.guard = threading.RLock()
+        self.output_lock = threading.RLock()
+        self.terminal_session: _VtSession | None = None
+        self.output_seq = 0
+        self.terminal_cols, self.terminal_rows = 120, 30
         self.worker: threading.Thread | None = None
         self.thread: threading.Thread | None = None
         self.last_poll = datetime.now().replace(second=0, microsecond=0) - timedelta(minutes=1)
         self.last_monitor = 0.0
         self.monitor_error = ""
         self.telegram = TelegramNotifier(self.note)
+
+    def resize_terminal(self, cols: int, rows: int):
+        cols, rows = max(20, min(400, int(cols))), max(5, min(200, int(rows)))
+        with self.output_lock:
+            self.terminal_cols, self.terminal_rows = cols, rows
+            session = self.terminal_session
+            if session is not None and not session.finished:
+                session.screen.resize(cols, rows)
+                if session.handle:
+                    try:
+                        session.log_size = session.handle.tell()
+                    except Exception:
+                        pass
+            proc = self.process
+        if proc is not None and hasattr(proc, "resize"):
+            try:
+                proc.resize(cols, rows)
+            except Exception:
+                pass
+
+    def terminal_snapshot(self, ident: str):
+        with self.output_lock:
+            session = self.terminal_session
+            if session is None or session.ident != ident:
+                return None
+            if session.handle:
+                try:
+                    session.handle.flush()
+                except Exception:
+                    pass
+            return {
+                "state": session.screen.export_state(),
+                "log_size": session.log_size,
+                "seq": self.output_seq,
+                "finished": session.finished,
+            }
 
     def emit(self, kind, **values):
         try:
@@ -715,7 +829,12 @@ class Engine:
 
     def send_input(self, text: str):
         with self.guard:
-            if not self.process or self.process.poll() is not None or not self.process.stdin:
+            if not self.process or self.process.poll() is not None:
+                raise ValueError("当前没有可接收输入的进程。")
+            if hasattr(self.process, "write_input"):
+                self.process.write_input(text + "\r")
+                return
+            if not self.process.stdin:
                 raise ValueError("当前没有可接收输入的进程。")
             run = self.store.run(self.active)
             self.process.stdin.write((text + "\n").encode(run["job"]["encoding"], errors="replace"))
@@ -731,57 +850,81 @@ class Engine:
         env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING=job["encoding"], VTGUI_RUN_ID=ident)
         local_scripts = Path(job["root"]) / ".venv" / ("Scripts" if os.name == "nt" else "bin")
         env["PATH"] = str(local_scripts) + os.pathsep + str(Path(job["root"]) / "binaries") + os.pathsep + env.get("PATH", "")
+        appname, cmdline = None, None
         if job.get("argv"):
             args = list(job["argv"])
             found = shutil.which(args[0], path=env["PATH"])
             if found:
                 args[0] = found
+            appname, cmdline = args[0], " " + subprocess.list2cmdline([str(a) for a in args[1:]])
+            pipe_args = args
         elif os.name == "nt" and job["shell"] == "powershell":
             import base64
             script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); $OutputEncoding = [Console]::OutputEncoding;\n" + job["command"] + "\n$vtguiSuccess = $?; $vtguiCode = $LASTEXITCODE; if ($null -ne $vtguiCode -and $vtguiCode -ne 0) { exit $vtguiCode }; if (-not $vtguiSuccess) { exit 1 }; exit 0"
             args = ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
                     base64.b64encode(script.encode("utf-16-le")).decode()]
+            appname = shutil.which(args[0], path=env["PATH"]) or args[0]
+            cmdline = " " + subprocess.list2cmdline(args[1:])
+            pipe_args = args
         elif os.name == "nt":
             script = self.store.logs / f"{ident}.cmd"
             script.write_bytes(("@echo off\r\nchcp 65001 >nul\r\n" + job["command"].replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n").encode("utf-8"))
             comspec = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
-            args = f'"{comspec}" /d /s /c ""{script}""'
+            appname = comspec
+            cmdline = f' /d /s /c ""{script}""'
+            pipe_args = f'"{comspec}" /d /s /c ""{script}""'
         else:
             args = ["/bin/sh", "-c", job["command"]]
-        group = WindowsProcessGroup() if os.name == "nt" else None
-        proc = None
+            pipe_args = args
+
+        # A packaged GUI must not impose its bundled DLL search path on DRMLAB.
+        restore_dlls = None
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            import ctypes
+            restore_dlls = ctypes.WinDLL("kernel32", use_last_error=True).SetDllDirectoryW
+            restore_dlls.argtypes = [ctypes.c_wchar_p]
+            restore_dlls.restype = ctypes.c_int
+            restore_dlls(None)
         try:
-            # A packaged GUI must not impose its bundled DLL search path on DRMLAB.
-            restore_dlls = None
-            if os.name == "nt" and getattr(sys, "frozen", False):
-                import ctypes
-                restore_dlls = ctypes.WinDLL("kernel32", use_last_error=True).SetDllDirectoryW
-                restore_dlls.argtypes = [ctypes.c_wchar_p]
-                restore_dlls.restype = ctypes.c_int
-                restore_dlls(None)
+            if os.name == "nt" and conpty.available() and appname:
+                pty_env = env.copy()
+                if pty_env.get("TERM", "").lower() in ("", "dumb", "unknown"):
+                    pty_env["TERM"] = "xterm-256color"
+                pty_env.setdefault("COLORTERM", "truecolor")
+                group = WindowsProcessGroup()
+                try:
+                    proc = conpty.ConPtyProcess(appname, cmdline, job["root"], pty_env,
+                                                self.terminal_cols, self.terminal_rows, group=group)
+                    self.process_group = group
+                    return proc
+                except Exception:
+                    group.close()
+                    # Fall back to the legacy pipe transport below.
+            group = WindowsProcessGroup() if os.name == "nt" else None
+            proc = None
             try:
-                proc = subprocess.Popen(args, cwd=job["root"], env=env, stdin=subprocess.PIPE,
+                proc = subprocess.Popen(pipe_args, cwd=job["root"], env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                                         start_new_session=os.name != "nt")
-            finally:
-                if restore_dlls:
-                    restore_dlls(str(sys._MEIPASS))
-            if group:
-                group.assign(proc)
-            self.process_group = group
-            return proc
-        except Exception:
-            if proc:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
-                for pipe in (proc.stdin, proc.stdout):
-                    if pipe:
-                        pipe.close()
-            if group:
-                group.close()
-            raise
+                if group:
+                    group.assign(proc)
+                self.process_group = group
+                return proc
+            except Exception:
+                if proc:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+                    for pipe in (proc.stdin, proc.stdout):
+                        if pipe:
+                            pipe.close()
+                if group:
+                    group.close()
+                raise
+        finally:
+            if restore_dlls:
+                restore_dlls(str(sys._MEIPASS))
 
     def _archive(self, job: dict, files: list[str], log, ident=None):
         source = resolved(job["root"], job["source"])
@@ -858,10 +1001,28 @@ class Engine:
         timer_stop = threading.Event()
         timed_out = threading.Event()
         watchdog = None
+        session = None
         try:
             with log_path.open("a", encoding="utf-8", buffering=1, newline="") as handle:
+                outputs = FinalOutputs(job.get("root", ""))
+                if os.name == "nt" and conpty.available():
+                    with self.output_lock:
+                        self.output_seq = 0
+                        session = _VtSession(ident, self.terminal_cols, self.terminal_rows, handle, outputs)
+                        self.terminal_session = session
+                    self.emit("vt_start", id=ident, cols=self.terminal_cols, rows=self.terminal_rows)
+
                 def log(text):
                     text = ANSI.sub("", text).replace("\x00", "")
+                    if session is not None:
+                        with self.output_lock:
+                            handle.write(text)
+                            handle.flush()
+                            session.log_size = handle.tell()
+                            self.output_seq += 1
+                            seq = self.output_seq
+                        self.emit("output", id=ident, text=text, vt=True, seq=seq, engine=True)
+                        return
                     handle.write(text)
                     handle.flush()
                     self.emit("output", id=ident, text=text, end=handle.tell())
@@ -890,6 +1051,10 @@ class Engine:
                         if self.cancel_event.is_set():
                             raise InterruptedError("启动前已取消")
                         self.process = self._spawn(job, ident)
+                    if session is not None and not hasattr(self.process, "read"):
+                        with self.output_lock:
+                            self.terminal_session = None
+                        session = None
                     def watch():
                         if not timer_stop.wait(job["timeout"]):
                             timed_out.set()
@@ -897,16 +1062,83 @@ class Engine:
                     if job["timeout"]:
                         watchdog = threading.Thread(target=watch, daemon=True)
                         watchdog.start()
-                    decoder = codecs.getincrementaldecoder(job["encoding"])(errors="replace")
-                    outputs = FinalOutputs(job["root"])
-                    while chunk := self.process.stdout.read(4096):
-                        text = decoder.decode(chunk)
-                        outputs.feed(text)
+                    if session is not None:
+                        chunk_queue: queue.Queue = queue.Queue()
+                        proc = self.process
+
+                        def pump_output():
+                            try:
+                                while True:
+                                    data = proc.read(8192)
+                                    if not data:
+                                        break
+                                    chunk_queue.put(data)
+                            except Exception:
+                                pass
+                            finally:
+                                chunk_queue.put(None)
+
+                        threading.Thread(target=pump_output, daemon=True).start()
+                        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+                        def handle_text(text: str):
+                            if not text:
+                                return
+                            with self.output_lock:
+                                session.screen.feed(text)
+                                session.log_size = handle.tell()
+                                self.output_seq += 1
+                                seq = self.output_seq
+                            self.emit("output", id=ident, text=text, vt=True, seq=seq)
+
+                        eof = False
+                        last_data = time.monotonic()
+                        while True:
+                            try:
+                                chunk = chunk_queue.get(timeout=0.05)
+                            except queue.Empty:
+                                chunk = b""
+                            if chunk is None:
+                                eof = True
+                            elif chunk:
+                                last_data = time.monotonic()
+                                handle_text(decoder.decode(chunk))
+                            if eof:
+                                code_now = self.process.poll() if self.process else None
+                                group = self.process_group
+                                active = group.active_processes() if group else 0
+                                if code_now is not None and active <= 0:
+                                    break
+                            elif self.process and self.process.poll() is not None:
+                                group = self.process_group
+                                active = group.active_processes() if group else 0
+                                if active <= 0 and time.monotonic() - last_data > 0.4:
+                                    break
+                        while True:
+                            try:
+                                tail = chunk_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if tail:
+                                handle_text(decoder.decode(tail))
+                        handle_text(decoder.decode(b"", final=True))
+                        with self.output_lock:
+                            session.flush()
+                            session.log_size = handle.tell()
+                            flush_seq = self.output_seq
+                        self.emit("vt_flush", id=ident, seq=flush_seq)
+                        outputs.feed("", final=True)
+                        code = self.process.wait()
+                    else:
+                        decoder = codecs.getincrementaldecoder(job["encoding"])(errors="replace")
+                        while chunk := self.process.stdout.read(4096):
+                            text = decoder.decode(chunk)
+                            outputs.feed(text)
+                            log(text)
+                        text = decoder.decode(b"", final=True)
+                        outputs.feed(text, final=True)
                         log(text)
-                    text = decoder.decode(b"", final=True)
-                    outputs.feed(text, final=True)
-                    log(text)
-                    code = self.process.wait()
+                        code = self.process.wait()
                     timer_stop.set()
                     if self.cancel_event.is_set():
                         status, message = "cancelled", "用户取消；不执行重试或自动移动"
@@ -947,7 +1179,14 @@ class Engine:
                 handle.write(f"\n执行异常：{message}\n")
                 handle.flush()
                 end = handle.tell()
-            self.emit("output", id=ident, text=f"\n执行异常：{message}\n", end=end)
+            if session is not None:
+                with self.output_lock:
+                    self.output_seq += 1
+                    seq = self.output_seq
+                    session.log_size = end
+                self.emit("output", id=ident, text=f"\n执行异常：{message}\n", vt=True, seq=seq, engine=True)
+            else:
+                self.emit("output", id=ident, text=f"\n执行异常：{message}\n", end=end)
         finally:
             timer_stop.set()
             if watchdog:
@@ -955,11 +1194,14 @@ class Engine:
             # Ensure no command is orphaned after an I/O or log error.
             self._kill_safely()
             with self.guard:
-                if self.process:
-                    self.process.wait(timeout=10)
-                    for pipe in (self.process.stdin, self.process.stdout):
+                proc = self.process
+                if proc:
+                    proc.wait(timeout=10)
+                    for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
                         if pipe:
                             pipe.close()
+                    if hasattr(proc, "close"):
+                        proc.close()
                 self.process = None
                 if self.process_group:
                     self.process_group.close()
@@ -970,6 +1212,8 @@ class Engine:
                     message += "；已取消，不执行重试或后续集数"
                 self.store.finish_run(ident, status, code, message, allow_followups=not self.shutdown.is_set() and not postprocess_failed)
                 self.active = None
+            with self.output_lock:
+                self.terminal_session = None
             self.notify_run(ident)
             self.emit("changed")
 

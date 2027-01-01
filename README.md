@@ -4,7 +4,7 @@
 
 ## 启动
 
-**安装包（推荐分享）**：从 [GitHub Releases](https://github.com/tumizp/VTGUI/releases/latest) 下载 `VTGUI-1.9.5-Setup-x64.exe`，发送给其他人即可。双击后按中文向导安装，支持选择安装位置、开始菜单入口及可选桌面快捷方式。适用于 Windows 10/11 x64，离线安装，无需安装 Python，也无需管理员权限。安装后从开始菜单启动 VTGUI，选择接收方自己的 DRMLAB 目录。
+**安装包（推荐分享）**：从 [GitHub Releases](https://github.com/tumizp/VTGUI/releases/latest) 下载 `VTGUI-1.9.6-Setup-x64.exe`，发送给其他人即可。双击后按中文向导安装，支持选择安装位置、开始菜单入口及可选桌面快捷方式。适用于 Windows 10/11 x64，离线安装，无需安装 Python，也无需管理员权限。安装后从开始菜单启动 VTGUI，选择接收方自己的 DRMLAB 目录。
 
 安装包只含 GUI 和运行库，不含分享者的配置、日志、定时任务或 DRMLAB。DRMLAB 及其依赖仍需自行准备。升级前先通过“退出程序”结束 GUI（仅关闭窗口仍会在托盘运行），运行新安装包即可覆盖安装；从 Windows“已安装的应用”或开始菜单卸载，均保留 `%LOCALAPPDATA%\VTGUI` 中的配置和日志，不删除 DRMLAB 及下载文件。安装包未进行数字签名。
 
@@ -16,9 +16,17 @@
 python main.py
 ```
 
-GUI 的源码运行仅依赖 Python 标准库。DRMLAB 自己所需的 Poetry、虚拟环境和相关二进制工具仍需安装好。可以在“工作区设置 → 检查运行环境”查看路径查找结果。
+GUI 的源码运行在 Windows 下额外使用 `pywinpty`（执行 `pip install -e .` 或 `pip install pywinpty` 即可，未安装时会自动回退为普通管道输出）。DRMLAB 自己所需的 Poetry、虚拟环境和相关二进制工具仍需安装好。可以在“工作区设置 → 检查运行环境”查看路径查找结果。
 
 `RUN.bat` 使用无控制台的 Python 启动 GUI，启动终端会自动退出，不会一直占用窗口。依次查找项目 `.venv` 的 `pythonw.exe`、系统 `pyw.exe`、`pythonw.exe`；没有 Python 时尝试已打包的 EXE。GUI 启动异常仍会弹窗提示，并写入数据目录的 `startup-error.log`。
+
+## 1.9.6 · ConPTY 伪终端与原地刷新进度
+
+Windows 下通过 ConPTY 伪终端运行命令，子进程检测到真实 TTY，终端支持原地刷新进度条、多行光标移动、ANSI/真彩色与 CJK 宽字符显示，交互输入正常回显。
+
+- unshackle/rich 的多行进度表、spinner 与颜色正常显示；DRMLAB 的 `\r` 进度不再逐行堆叠。
+- 终端尺寸随窗口自适应，运行中切换任务可快照接续实时画面；历史记录保存为去掉动画帧后的整洁日志。
+- 非 Windows 或缺少 `pywinpty` 时自动回退到普通管道模式。
 
 ## 1.9.5 · 托盘 Logo 图标
 
@@ -44,7 +52,7 @@ GUI 的源码运行仅依赖 Python 标准库。DRMLAB 自己所需的 Poetry、
 ===VT_FINAL_FILE=== E:\unshackle-dev\downloads\Example.Series\Episode.mkv
 ```
 
-终端保留原始输出。定时任务成功后，若输出包含这些标记，仅从标记关联的路径中选取本次新增/更新成品，再执行稳定性检查、重命名和移动。兼容分段输出、ANSI 颜色、中文及空格路径。未输出标记的命令继续使用原有目录快照方式。标记不会扩大任务配置的成品目录或通配符范围，也不会触发单次任务的自动移动；失败、取消的任务不会处理成品。
+终端通过 ConPTY 以完整伪终端方式运行命令，实时原地刷新进度条并保留 ANSI 颜色与光标布局；日志文件保存去掉动画帧后的整洁文本。定时任务成功后，若输出包含这些标记，仅从标记关联的路径中选取本次新增/更新成品，再执行稳定性检查、重命名和移动。兼容分段输出、ANSI 颜色、中文及空格路径。未输出标记的命令继续使用原有目录快照方式。标记不会扩大任务配置的成品目录或通配符范围，也不会触发单次任务的自动移动；失败、取消的任务不会处理成品。
 
 定时任务的执行目录设为 unshackle 根目录；成品目录默认 `downloads`，如果 unshackle 配置或命令的 `--output-dir` 指向其他位置，请同步修改任务的成品目录。目的地、移动方式、重命名和逐集配置方式与 DRMLAB 相同。不同项目的定时任务各自保存执行目录，可在同一队列中执行。
 
@@ -69,11 +77,11 @@ GUI 的源码运行仅依赖 Python 标准库。DRMLAB 自己所需的 Poetry、
 3. 点击“执行任务”或按 `Ctrl + Enter`。
 4. 左侧显示等待、执行、完成、失败、取消和中断记录，点击记录切换日志，双击查看完整任务配置。
 
-支持多行命令、实时标准输出及错误输出、普通文本交互输入、日志查找、清屏和完整日志导出。按 `Ctrl + F` 聚焦查找框。
+支持多行命令、实时标准输出及错误输出、普通文本交互输入、原地刷新的彩色进度条（unshackle/rich 等）、日志查找、清屏和完整日志导出。按 `Ctrl + F` 聚焦查找框。
 
 命令的工作目录始终是对应任务保存的所选工作目录。环境变量会继承 GUI 的启动环境，并优先加入 `<DRMLAB>/.venv/Scripts` 和 `<DRMLAB>/binaries`。每个任务有独立的终端进程，上一任务中的 `cd`、`set` 不影响下一任务；需要设置环境时请写在同一个任务内。
 
-这是进程输出工作台，不是完整的伪终端：不支持需要完整 TTY 的全屏界面、光标绘制、密码隐藏输入等。输出编码默认 UTF-8；旧工具乱码可在设置或定时任务中改为 `gb18030`。
+Windows 10/11 下使用 ConPTY 伪终端与内置 VT 屏幕模拟，支持进度条原地刷新、多行光标移动、ANSI/真彩色、CJK 宽字符及交互输入，子进程检测到真实 TTY。终端尺寸随窗口自适应；完成后的历史记录以整洁纯文本日志保存。非 Windows 或缺少 `pywinpty` 时自动回退为普通管道模式。输出编码默认 UTF-8；旧工具乱码可在设置或定时任务中改为 `gb18030`。
 
 可先用无副作用的命令测试：
 
@@ -247,7 +255,7 @@ python main.py --data-dir E:\VTGUI-Data
 
 推送到 `main`、提交面向 `main` 的 Pull Request，或在 Actions 中手动运行 **Windows packages and GHCR archive**，会在 Windows x64 上执行源码/UI 测试、构建程序与离线安装包、验证打包程序，以及验证安装、升级和卸载。全部通过后，Actions 的 Artifacts 提供安装包、便携 ZIP、构建信息与 SHA-256 校验文件，保留 30 天。
 
-`main` 和 `v*` 标签的成功构建另外使用 [ORAS](https://oras.land/docs/) 将同一批 Windows 文件上传至 GHCR，并重新拉取、校验全部文件后发布别名。归档地址为 `ghcr.io/<GitHub用户名>/<小写仓库名>`；`latest` 对应最新成功的 `main` 构建，`sha-<完整提交哈希>` 对应提交，`build-<运行ID>-<重跑次数>` 对应单次构建。版本标签还会产生 `v1.9.5`、`1.9.5` 这样的归档标签，以及附带下载文件的 GitHub Release。普通 `main` 构建不会发布到 Releases；正式发布需推送与 `pyproject.toml` 版本一致的标签。
+`main` 和 `v*` 标签的成功构建另外使用 [ORAS](https://oras.land/docs/) 将同一批 Windows 文件上传至 GHCR，并重新拉取、校验全部文件后发布别名。归档地址为 `ghcr.io/<GitHub用户名>/<小写仓库名>`；`latest` 对应最新成功的 `main` 构建，`sha-<完整提交哈希>` 对应提交，`build-<运行ID>-<重跑次数>` 对应单次构建。版本标签还会产生 `v1.9.6`、`1.9.6` 这样的归档标签，以及附带下载文件的 GitHub Release。普通 `main` 构建不会发布到 Releases；正式发布需推送与 `pyproject.toml` 版本一致的标签。
 
 GHCR 中保存的是 Windows 文件的 OCI 归档，使用 ORAS 取回后在 Windows 运行。源码和正式版本安装包通过公开仓库及 Releases 提供；GHCR 归档保持私有，并通过来源标注关联仓库。流水线使用自动提供的 `GITHUB_TOKEN`，无需另配上传密钥。私有归档的本机下载需要有包读取权限的 GitHub 登录及 `read:packages` 令牌：
 
@@ -260,8 +268,8 @@ oras pull ghcr.io/<GitHub用户名>/<小写仓库名>:latest --output .\VTGUI-do
 发布新版时，先同步修改 `pyproject.toml` 和 `vtgui/__init__.py` 中的三段数字版本并提交，再推送匹配标签，例如：
 
 ```powershell
-git tag v1.9.5
-git push origin v1.9.5
+git tag v1.9.6
+git push origin v1.9.6
 ```
 
 每次构建的 Actions 摘要会列出实际 GHCR 引用和已校验的 digest。可使用 `@sha256:...` 引用取回该次构建的确定版本。便携 ZIP 解压后运行 `VTGUI/VTGUI.exe`，保留整个文件夹。

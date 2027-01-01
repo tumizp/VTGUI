@@ -9,6 +9,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
 from datetime import datetime
 
 from . import __version__
@@ -16,6 +17,8 @@ from .projects import project_name
 from .core import (DEFAULTS, STATUSES, Engine, Store, next_occurrence, resolved,
                    validate_job, episodic, normalize_roots, schedule_times)
 from .rename import renamed_name, validate_rename, RenameError
+from .terminal import (DEFAULT_BG, DEFAULT_FG, DEFAULT_STYLE, FLAG_BOLD, FLAG_DIM, FLAG_ITALIC,
+                       FLAG_REVERSE, FLAG_UNDERLINE, TerminalScreen, color_hex, line_runs)
 from .telegram import TELEGRAM_DEFAULTS, validate_telegram
 from .tray import WindowsTray
 from .resources import ICON_PATH
@@ -355,6 +358,20 @@ class App(tk.Tk):
         self.selected_run = None
         self.log_end = 0
         self.closing = False
+        self.vt_model = None
+        self.vt_marker = None
+        self.vt_seq = 0
+        self.vt_tag_cache = {}
+        self.vt_tag_counter = 0
+        self.vt_fonts = {}
+        self.vt_dirty = False
+        self.vt_size = None
+        self.vt_resize_after = None
+        self._terminal_font = tkfont.Font(family="Cascadia Code", size=10)
+        self.vt_fonts[(False, False)] = self._terminal_font
+        for key, options in (((True, False), {"weight": "bold"}), ((False, True), {"slant": "italic"}),
+                             ((True, True), {"weight": "bold", "slant": "italic"})):
+            self.vt_fonts[key] = tkfont.Font(family="Cascadia Code", size=10, **options)
         self.tray = WindowsTray(f"VTGUI {__version__} · 双击显示主窗口，右键退出")
         self._tray_window_state = "normal"
         self.page_name = "work"
@@ -516,12 +533,13 @@ class App(tk.Tk):
         terminal_body = tk.Frame(right, bg=INPUT)
         terminal_body.grid(row=1, column=0, sticky="nsew")
         self.terminal = tk.Text(terminal_body, bg="#090f1b", fg="#c8d7e9", insertbackground=FG, height=7,
-                                font=("Cascadia Code", 10), wrap="word", relief="flat", padx=14, pady=12, state="disabled")
+                                font=self._terminal_font, wrap="none", relief="flat", padx=14, pady=12, state="disabled")
         self.terminal.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(terminal_body, orient="vertical", command=self.terminal.yview)
         sb.pack(side="right", fill="y")
         self.terminal.configure(yscrollcommand=sb.set)
         self.terminal.tag_configure("match", background="#6a5927", foreground="white")
+        self.terminal.bind("<Configure>", self._queue_terminal_resize)
         self.append_terminal("欢迎使用 VTGUI\n\n1. 添加工作目录（至多 3 个）并在顶部选择\n2. 输入命令并执行\n3. 在左侧记录中切换终端输出\n\n终端同时显示标准输出和错误输出；完整日志保存在独立数据目录。\n")
         bottom = tk.Frame(right, bg=PANEL)
         bottom.grid(row=2, column=0, sticky="ew", padx=10, pady=(6, 10))
@@ -644,7 +662,7 @@ class App(tk.Tk):
         info = card(body)
         info.pack(fill="x", pady=(0, 14))
         label(info, "独立运行", 12, ACCENT).pack(anchor="w", padx=18, pady=(14, 6))
-        label(info, "支持 DRMLAB / unshackle，无需导入项目模块。执行命令时自动加入所选目录的 .venv/Scripts 和 binaries 到 PATH。\n剧集模式会搬走整部目录（包括已有集数）；请将成品目录设为各剧集目录的上级，并避免其他程序同时写入。\n交互输入适用于普通文本提示；全屏终端程序、密码隐藏提示等不提供完整 TTY 支持。", 9, MUTED, justify="left", wraplength=890).pack(anchor="w", padx=18, pady=(0, 14))
+        label(info, "支持 DRMLAB / unshackle，无需导入项目模块。执行命令时自动加入所选目录的 .venv/Scripts 和 binaries 到 PATH。\n剧集模式会搬走整部目录（包括已有集数）；请将成品目录设为各剧集目录的上级，并避免其他程序同时写入。\nWindows 下通过 ConPTY 提供完整伪终端：支持 unshackle 等 rich 进度条原地刷新、ANSI 颜色、光标移动及交互输入。", 9, MUTED, justify="left", wraplength=890).pack(anchor="w", padx=18, pady=(0, 14))
         tools = tk.Frame(page, bg=BG)
         tools.pack(fill="x", pady=(14, 0))
         button(tools, "保存设置", self.save_settings, True).pack(side="right")
@@ -810,15 +828,27 @@ class App(tk.Tk):
             return
         self.selected_run = run["id"]
         self.log_end = 0
-        self.clear_terminal()
+        snapshot = None
+        if run["status"] == "running":
+            snapshot = self.engine.terminal_snapshot(run["id"])
+        if snapshot is not None and not snapshot.get("finished"):
+            self._select_live_vt(run, snapshot)
+            return
+        self._vt_discard()
+        self._wipe_terminal_text()
         path = self.store.logs / f"{run['id']}.log"
         try:
             with path.open("rb") as handle:
                 size = handle.seek(0, 2)
-                handle.seek(max(0, size - 1024 * 1024))
-                text = handle.read().decode("utf-8", errors="replace")
-                self.log_end = handle.tell()
-            self.append_terminal(("[仅显示日志末尾 1MB；可导出完整日志]\n" if size > 1024 * 1024 else "") + text)
+                limit = min(size, int(snapshot["log_size"])) if snapshot is not None else size
+                start = max(0, limit - 1024 * 1024)
+                handle.seek(start)
+                text = handle.read(limit - start).decode("utf-8", errors="replace")
+                self.log_end = limit if snapshot is not None else size
+            if snapshot is not None:
+                self.vt_seq = int(snapshot.get("seq", 0))
+            truncated = start > 0 or (snapshot is not None and limit < size)
+            self.append_terminal(("[仅显示日志末尾 1MB；可导出完整日志]\n" if truncated else "") + text)
         except FileNotFoundError:
             self.append_terminal(f"任务：{run['job']['name']}\n目录：{run['job']['root']}\n$ {run['job']['command']}\n\n等待执行…\n")
 
@@ -847,10 +877,29 @@ class App(tk.Tk):
         area.configure(state="disabled")
         button(win, "关闭", win.destroy).pack(pady=(0, 15))
 
-    def clear_terminal(self):
+    def _wipe_terminal_text(self):
         self.terminal.configure(state="normal")
         self.terminal.delete("1.0", "end")
         self.terminal.configure(state="disabled")
+
+    def _vt_discard(self):
+        self.vt_model = None
+        self.vt_marker = None
+        self.vt_seq = 0
+        self.vt_dirty = False
+
+    def _vt_ensure_marker(self):
+        marks = self.terminal.mark_names()
+        if "vt_screen" not in marks:
+            self.terminal.mark_set("vt_screen", "end-1c")
+        self.terminal.mark_gravity("vt_screen", "right")
+        self.vt_marker = "vt_screen"
+
+    def clear_terminal(self):
+        self._wipe_terminal_text()
+        if self.vt_model is not None:
+            self._vt_ensure_marker()
+            self._vt_render_screen()
 
     def append_terminal(self, text):
         self.terminal.configure(state="normal")
@@ -860,6 +909,242 @@ class App(tk.Tk):
         self.terminal.configure(state="disabled")
         if self.autoscroll.get():
             self.terminal.see("end")
+
+    def _trim_terminal_text(self):
+        counted = self.terminal.count("1.0", "end-1c", "chars")
+        total = int(counted[0]) if counted else 0
+        if total <= 1024 * 1024:
+            return
+        cutoff = self.terminal.index("end-800000c")
+        if self.vt_marker and self.vt_marker in self.terminal.mark_names():
+            if self.terminal.compare(self.vt_marker, "<", cutoff):
+                return
+        self.terminal.delete("1.0", cutoff)
+
+    @staticmethod
+    def _blend_hex(fg: str, bg: str, ratio: float) -> str:
+        f = tuple(int(fg[i:i + 2], 16) for i in (1, 3, 5))
+        b = tuple(int(bg[i:i + 2], 16) for i in (1, 3, 5))
+        mixed = tuple(int(fv * ratio + bv * (1 - ratio)) for fv, bv in zip(f, b))
+        return f"#{mixed[0]:02x}{mixed[1]:02x}{mixed[2]:02x}"
+
+    def _vt_tag(self, style):
+        if style == DEFAULT_STYLE:
+            return None
+        tag = self.vt_tag_cache.get(style)
+        if tag:
+            return tag
+        fg_code, bg_code, flags = style
+        fg = color_hex(fg_code, "#c8d7e9")
+        bg = color_hex(bg_code, "#090f1b")
+        if flags & FLAG_REVERSE:
+            fg, bg = bg, fg
+        if flags & FLAG_DIM:
+            fg = self._blend_hex(fg, bg, 0.55)
+        options = {"foreground": fg}
+        if bg_code != DEFAULT_BG or flags & FLAG_REVERSE:
+            options["background"] = bg
+        font_key = (bool(flags & FLAG_BOLD), bool(flags & FLAG_ITALIC))
+        if font_key != (False, False):
+            options["font"] = self.vt_fonts[font_key]
+        if flags & FLAG_UNDERLINE:
+            options["underline"] = True
+        self.vt_tag_counter += 1
+        tag = f"vt_{self.vt_tag_counter}"
+        self.terminal.tag_configure(tag, **options)
+        self.vt_tag_cache[style] = tag
+        return tag
+
+    def _vt_append_cells(self, cells, pieces, spans, offset):
+        end = len(cells)
+        while end > 0:
+            ch, style = cells[end - 1]
+            if ch == " " and style == DEFAULT_STYLE:
+                end -= 1
+            else:
+                break
+        for text, style in line_runs(cells[:end]):
+            if not text:
+                continue
+            if style != DEFAULT_STYLE:
+                spans.append((offset, offset + len(text), style))
+            pieces.append(text)
+            offset += len(text)
+        return offset
+
+    def _vt_render_screen(self):
+        model = self.vt_model
+        if model is None or not self.terminal.winfo_exists():
+            return
+        self.vt_dirty = False
+        rows = model.screen_lines()
+        while rows:
+            cells, _ = rows[-1]
+            if any(ch != " " for ch, _ in cells):
+                break
+            rows.pop()
+        pieces = []
+        spans = []
+        offset = 0
+        for index, (cells, _) in enumerate(rows):
+            offset = self._vt_append_cells(cells, pieces, spans, offset)
+            if index < len(rows) - 1:
+                pieces.append("\n")
+                offset += 1
+        text = "".join(pieces)
+        self.terminal.configure(state="normal")
+        try:
+            self._vt_ensure_marker()
+            start = self.terminal.index(self.vt_marker)
+            self.terminal.delete(self.vt_marker, "end-1c")
+            if text:
+                self.terminal.insert(self.vt_marker, text)
+                for begin, end, style in spans:
+                    tag = self._vt_tag(style)
+                    if tag:
+                        self.terminal.tag_add(tag, f"{start}+{begin}c", f"{start}+{end}c")
+            self.terminal.mark_set(self.vt_marker, start)
+            self._trim_terminal_text()
+        finally:
+            self.terminal.configure(state="disabled")
+        if self.autoscroll.get():
+            self.terminal.see("end")
+
+    def _vt_history_line(self, cells, wrap_next):
+        if self.vt_marker is None:
+            return
+        pieces = []
+        spans = []
+        self._vt_append_cells(cells, pieces, spans, 0)
+        text = "".join(pieces) + "\n"
+        self.terminal.configure(state="normal")
+        try:
+            self._vt_ensure_marker()
+            start = self.terminal.index(self.vt_marker)
+            self.terminal.insert(self.vt_marker, text)
+            for begin, end, style in spans:
+                tag = self._vt_tag(style)
+                if tag:
+                    self.terminal.tag_add(tag, f"{start}+{begin}c", f"{start}+{end}c")
+            self._trim_terminal_text()
+        finally:
+            self.terminal.configure(state="disabled")
+
+    def _vt_start(self, cols: int, rows: int):
+        self._vt_discard()
+        self._wipe_terminal_text()
+        self._vt_ensure_marker()
+        self.vt_model = TerminalScreen(int(cols), int(rows), on_line=self._vt_history_line)
+        self.vt_seq = 0
+        self.vt_dirty = True
+
+    def _vt_engine_message(self, text: str, seq: int):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if self.vt_dirty and self.vt_model is not None:
+            self._vt_render_screen()
+        if self.vt_model is not None and self.vt_marker is not None:
+            self.terminal.configure(state="normal")
+            try:
+                self._vt_ensure_marker()
+                if text:
+                    self.terminal.insert(self.vt_marker, text)
+                    self._trim_terminal_text()
+            finally:
+                self.terminal.configure(state="disabled")
+        elif text:
+            self.append_terminal(text)
+        if self.vt_model is not None:
+            self.vt_seq = max(self.vt_seq, seq)
+        if self.autoscroll.get():
+            self.terminal.see("end")
+
+    def _vt_finish_live(self):
+        model = self.vt_model
+        if model is None:
+            return
+        rows = model.screen_lines()
+        last = -1
+        for index, (cells, _) in enumerate(rows):
+            if any(ch != " " for ch, _ in cells):
+                last = index
+        for index in range(last + 1):
+            cells, wrap_next = rows[index]
+            self._vt_history_line(cells, wrap_next)
+        self.terminal.configure(state="normal")
+        try:
+            self._vt_ensure_marker()
+            self.terminal.delete(self.vt_marker, "end-1c")
+            self.terminal.mark_set(self.vt_marker, "end-1c")
+            try:
+                self.terminal.mark_unset(self.vt_marker)
+            except tk.TclError:
+                pass
+        finally:
+            self.terminal.configure(state="disabled")
+        self.vt_model = None
+        self.vt_marker = None
+        self.vt_dirty = False
+        if self.autoscroll.get():
+            self.terminal.see("end")
+
+    def _select_live_vt(self, run, snapshot):
+        path = self.store.logs / f"{run['id']}.log"
+        log_size = int(snapshot.get("log_size", 0))
+        prefix = ""
+        truncated = False
+        try:
+            with path.open("rb") as handle:
+                size = min(log_size, handle.seek(0, 2))
+                start = max(0, size - 1024 * 1024)
+                truncated = start > 0
+                handle.seek(start)
+                prefix = handle.read(size - start).decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            prefix = ""
+        self._vt_discard()
+        self._wipe_terminal_text()
+        if prefix:
+            self.append_terminal(("[仅显示日志末尾 1MB；可导出完整日志]\n" if truncated else "") + prefix)
+        self._vt_ensure_marker()
+        state = snapshot["state"]
+        model = TerminalScreen(state["cols"], state["rows"], on_line=self._vt_history_line)
+        model.load_state(state)
+        self.vt_model = model
+        self.vt_seq = int(snapshot.get("seq", 0))
+        self.vt_dirty = True
+        self._vt_render_screen()
+
+    def _queue_terminal_resize(self, event=None):
+        if self.closing:
+            return
+        if self.vt_resize_after:
+            self.after_cancel(self.vt_resize_after)
+        self.vt_resize_after = self.after(120, self._apply_terminal_size)
+
+    def _apply_terminal_size(self):
+        self.vt_resize_after = None
+        if self.closing or not self.terminal.winfo_exists():
+            return
+        width = self.terminal.winfo_width()
+        height = self.terminal.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+        char_w = max(4, self._terminal_font.measure("M"))
+        line_h = max(8, self._terminal_font.metrics("linespace"))
+        cols = max(20, min(400, (width - 28) // char_w))
+        rows = max(5, min(200, (height - 24) // line_h))
+        if self.vt_size == (cols, rows):
+            return
+        self.vt_size = (cols, rows)
+        self.engine.resize_terminal(cols, rows)
+        if self.vt_model is not None:
+            self.terminal.configure(state="normal")
+            try:
+                self._vt_ensure_marker()
+                self.vt_model.resize(cols, rows)
+            finally:
+                self.terminal.configure(state="disabled")
+            self._vt_render_screen()
 
     def find_output(self):
         needle = self.search.get()
@@ -1024,23 +1309,46 @@ class App(tk.Tk):
         if self.closing:
             return
         changed = False
-        batch = []
+        legacy_parts = []
         for _ in range(800):
             try:
                 event = self.engine.events.get_nowait()
             except queue.Empty:
                 break
-            if event["kind"] == "changed":
+            kind = event["kind"]
+            if kind == "changed":
                 changed = True
-            elif event["kind"] == "output" and event["id"] == self.selected_run:
-                if event["end"] > self.log_end:
-                    batch.append(event["text"])
-                    self.log_end = event["end"]
-        if batch:
-            self.append_terminal("".join(batch))
+            elif event.get("id") != self.selected_run:
+                continue
+            elif kind == "vt_start":
+                if self.vt_model is None or self.vt_seq == 0:
+                    self._vt_start(event["cols"], event["rows"])
+            elif kind == "vt_flush":
+                self._vt_finish_live()
+            elif kind == "output":
+                if event.get("vt"):
+                    seq = int(event.get("seq", 0))
+                    if event.get("engine"):
+                        if seq > self.vt_seq:
+                            self._vt_engine_message(event["text"], seq)
+                            self.vt_seq = max(self.vt_seq, seq)
+                    elif self.vt_model is not None and seq > self.vt_seq:
+                        self.vt_model.feed(event["text"])
+                        self.vt_seq = seq
+                        self.vt_dirty = True
+                else:
+                    if self.vt_model is not None:
+                        self._vt_discard()
+                    if event["end"] > self.log_end:
+                        legacy_parts.append(event["text"])
+                        self.log_end = event["end"]
+        if self.vt_dirty and self.vt_model is not None:
+            self._vt_render_screen()
+        if legacy_parts:
+            self.append_terminal("".join(legacy_parts))
         if changed:
             self.refresh()
-        self.after(100, self.pump)
+        self.after(50, self.pump)
 
     def clock_tick(self):
         if self.closing:

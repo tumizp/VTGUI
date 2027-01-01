@@ -1,4 +1,5 @@
 """Widget integration checks; no DRMLAB commands are run."""
+import gc
 import json
 import queue
 from pathlib import Path
@@ -26,6 +27,11 @@ class UITests(unittest.TestCase):
         cls.app.destroy()
         cls.store.db.close()
         cls.temp.cleanup()
+
+    def tearDown(self):
+        # Destroyed dialogs leave Tk variables behind; finalize them on the
+        # main thread instead of later on an engine/exit worker thread.
+        gc.collect()
 
     def test_clear_run_history(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -129,24 +135,12 @@ class UITests(unittest.TestCase):
                 with patch.object(app, "tray", tray), patch.object(engine, "close") as stop, \
                         patch.object(app, "destroy", wraps=app.destroy) as destroy:
                     app.exit_button.invoke()
-                    started = time.monotonic()
-                    iterations = 0
-                    for iteration in range(100):
-                        iterations = iteration
+                    for _ in range(100):
                         if destroy.called:
                             break
                         app.update()
                         time.sleep(.01)
-                    import sys
-                    import threading
-                    import traceback
-                    frames = sys._current_frames()
-                    stacks = {t.name: "".join(traceback.format_stack(frames[t.ident])[-2:]).replace("\n", " | ")
-                              for t in threading.enumerate() if t.ident in frames and t is not threading.current_thread()}
-                    self.assertTrue(destroy.called, f"closing={app.closing} state={app.state()} stop={stop.call_count} "
-                                                    f"active={engine.active} after={app.tk.call('after', 'info')} "
-                                                    f"iterations={iterations} elapsed={time.monotonic() - started:.3f} "
-                                                    f"threads={stacks}")
+                    self.assertTrue(destroy.called)
                     stop.assert_called_once()
                     tray.stop.assert_called_once()
             finally:

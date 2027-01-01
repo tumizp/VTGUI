@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
 from pathlib import Path
@@ -1396,6 +1397,9 @@ class App(tk.Tk):
         if self.engine.active or queued:
             if not messagebox.askyesno("退出 VTGUI", "退出将终止当前任务并停止调度。等待队列会保留到下次启动。是否退出？", parent=self):
                 return
+        # Finalize closed dialogs' Tk variables on the main thread so the
+        # engine shutdown thread never touches Tcl finalizers.
+        gc.collect()
         self.closing = True
         self.status.configure(text="正在停止引擎和子进程…")
         done = threading.Event()

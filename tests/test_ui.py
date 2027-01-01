@@ -137,11 +137,16 @@ class UITests(unittest.TestCase):
                             break
                         app.update()
                         time.sleep(.01)
+                    import sys
                     import threading
+                    import traceback
+                    frames = sys._current_frames()
+                    stacks = {t.name: "".join(traceback.format_stack(frames[t.ident])[-2:]).replace("\n", " | ")
+                              for t in threading.enumerate() if t.ident in frames and t is not threading.current_thread()}
                     self.assertTrue(destroy.called, f"closing={app.closing} state={app.state()} stop={stop.call_count} "
                                                     f"active={engine.active} after={app.tk.call('after', 'info')} "
                                                     f"iterations={iterations} elapsed={time.monotonic() - started:.3f} "
-                                                    f"threads={[t.name for t in threading.enumerate()]}")
+                                                    f"threads={stacks}")
                     stop.assert_called_once()
                     tray.stop.assert_called_once()
             finally:

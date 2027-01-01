@@ -68,7 +68,16 @@ jobs:
           python -m unittest discover -s tests -v *>&1 | Tee-Object -FilePath $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            $tail = (Get-Content $log | Select-Object -Last 80) -join "`n"
+            $lines = Get-Content $log
+            $hit = $lines | Select-String -Pattern '^(FAIL|ERROR): ' | Select-Object -First 1
+            if ($hit) {
+              $start = $hit.LineNumber - 1
+              $end = [Math]::Min($lines.Count - 1, $start + 24)
+              $tail = ($lines[$start..$end] -join "`n")
+            } else {
+              $tail = ($lines | Select-Object -Last 20) -join "`n"
+            }
+            $tail = $tail.Substring(0, [Math]::Min(3000, $tail.Length))
             $tail = $tail -replace '%','%25' -replace "`r",'%0D' -replace "`n",'%0A'
             Write-Output "::error title=unittest failure::$tail"
             exit $code

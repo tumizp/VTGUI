@@ -69,6 +69,15 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $lines = Get-Content $log
+            $tkHit = $lines | Select-String -Pattern 'Exception in Tkinter callback' | Select-Object -Last 1
+            if ($tkHit) {
+              $start = $tkHit.LineNumber - 1
+              $end = [Math]::Min($lines.Count - 1, $start + 24)
+              $tkTail = ($lines[$start..$end] -join "`n")
+              $tkTail = $tkTail.Substring(0, [Math]::Min(3000, $tkTail.Length))
+              $tkTail = $tkTail -replace '%','%25' -replace "`r",'%0D' -replace "`n",'%0A'
+              Write-Output "::error title=Tk callback exception::$tkTail"
+            }
             $hit = $lines | Select-String -Pattern '^(FAIL|ERROR): ' | Select-Object -First 1
             if ($hit) {
               $start = $hit.LineNumber - 1

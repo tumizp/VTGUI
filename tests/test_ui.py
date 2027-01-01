@@ -129,13 +129,19 @@ class UITests(unittest.TestCase):
                 with patch.object(app, "tray", tray), patch.object(engine, "close") as stop, \
                         patch.object(app, "destroy", wraps=app.destroy) as destroy:
                     app.exit_button.invoke()
-                    for _ in range(100):
+                    started = time.monotonic()
+                    iterations = 0
+                    for iteration in range(100):
+                        iterations = iteration
                         if destroy.called:
                             break
                         app.update()
                         time.sleep(.01)
+                    import threading
                     self.assertTrue(destroy.called, f"closing={app.closing} state={app.state()} stop={stop.call_count} "
-                                                    f"active={engine.active} after={app.tk.call('after', 'info')}")
+                                                    f"active={engine.active} after={app.tk.call('after', 'info')} "
+                                                    f"iterations={iterations} elapsed={time.monotonic() - started:.3f} "
+                                                    f"threads={[t.name for t in threading.enumerate()]}")
                     stop.assert_called_once()
                     tray.stop.assert_called_once()
             finally:

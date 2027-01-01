@@ -134,7 +134,8 @@ class UITests(unittest.TestCase):
                             break
                         app.update()
                         time.sleep(.01)
-                    self.assertTrue(destroy.called)
+                    self.assertTrue(destroy.called, f"closing={app.closing} state={app.state()} stop={stop.call_count} "
+                                                    f"active={engine.active} after={app.tk.call('after', 'info')}")
                     stop.assert_called_once()
                     tray.stop.assert_called_once()
             finally:
